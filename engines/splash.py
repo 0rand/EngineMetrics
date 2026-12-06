@@ -191,8 +191,11 @@ def draw(stdscr, cur, prev, history, start_time, host, port, interval, rate_hist
     y += 1
 
     # ---- Live Throughput ----
-    tg_live = cur["splash_decode_tokens_per_second"]
-    pp_live = cur["splash_prefill_tokens_per_second"]
+    # Splash gauges hold last value when idle; gate on scheduler state to show 0
+    decoding = cur["splash_scheduler_decoding"] > 0
+    prefilling = cur["splash_scheduler_prefilling"] > 0
+    tg_live = cur["splash_decode_tokens_per_second"] if decoding else 0.0
+    pp_live = cur["splash_prefill_tokens_per_second"] if prefilling else 0.0
     
     if rate_hist is not None:
         rate_hist.append((cur["t"], pp_live, tg_live))
