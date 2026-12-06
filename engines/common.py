@@ -81,6 +81,84 @@ def get_value(metrics, key, default=0.0):
     return metrics.get(key, default)
 
 
+_LABEL_PAIR_RE = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
+_METRIC_LINE_RE = re.compile(r"^([\w:]+)(?:\{([^}]*)\})?\s+([\d.eE+-]+)$")
+
+
+def parse_labels(label_str):
+    """Parse a Prometheus label string 'k="v",k2="v2"' into a dict."""
+    if not label_str:
+        return {}
+    return {k: v.replace('\\"', '"') for k, v in _LABEL_PAIR_RE.findall(label_str)}
+
+
+def fetch_metrics_labeled(host, port, keep_buckets=False):
+    """Label-aware /metrics parse.
+
+    Returns (flat, series, model_name):
+      flat   — {name: last_value} (backward-compatible with fetch_metrics)
+      series — {name: [(labels_dict, value), ...]} every labeled series kept
+      model_name — first model_name label seen, or None
+
+    `_created` lines are always dropped; `_bucket` lines only kept when
+    keep_buckets=True (they are the raw material for percentile estimates).
+    """
+    try:
+        text = http_get(f"http://{host}:{port}/metrics")
+    except Exception as e:
+        return {"_error": str(e)}, {}, None
+    flat, series, model_name = {}, {}, None
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = _METRIC_LINE_RE.match(line)
+        if not m:
+            continue
+        name, labels_s, value = m.group(1), m.group(2) or "", float(m.group(3))
+        if "_created" in name:
+            continue
+        if name.endswith("_bucket") and not keep_buckets:
+            continue
+        labels = parse_labels(labels_s)
+        flat[name] = value
+        series.setdefault(name, []).append((labels, value))
+        if labels.get("model_name") and model_name is None:
+            model_name = labels["model_name"]
+    return flat, series, model_name
+
+
+def percentile_from_buckets(buckets, total, q):
+    """Estimate the q-quantile (0..1) from cumulative histogram buckets.
+
+    buckets: {upper_bound: cumulative_count} (le="+Inf" entries are ignored —
+    they cannot be interpolated). total: total observation count. Linear
+    interpolation inside the bucket, Prometheus-text style. None when empty.
+    """
+    if total <= 0 or not buckets:
+        return None
+    pts = sorted((u, c) for u, c in buckets.items() if u != float("inf"))
+    if not pts:
+        return None
+    target = q * total
+    prev_u, prev_c = 0.0, 0.0
+    for u, c in pts:
+        if c >= target:
+            if c <= prev_c:
+                return u
+            return prev_u + (target - prev_c) / (c - prev_c) * (u - prev_u)
+        prev_u, prev_c = u, c
+    return pts[-1][0]
+
+
+def bucket_delta(cur_buckets, prev_buckets):
+    """Per-bucket deltas between two cumulative bucket dicts (engine restart
+   -safe: negative totals are caught by the caller via total <= 0)."""
+    if prev_buckets is None:
+        return dict(cur_buckets)
+    return {u: c - prev_buckets.get(u, 0.0) for u, c in cur_buckets.items()}
+
+
 def format_num(n):
     if n >= 1e9:
         return f"{n/1e9:.1f}B"
@@ -109,6 +187,8 @@ def format_uptime(seconds):
 
 
 def format_bytes(n):
+    if n >= 1e12:
+        return f"{n/1e12:.2f}T"
     if n >= 1e9:
         return f"{n/1e9:.1f}G"
     if n >= 1e6:
@@ -155,8 +235,8 @@ def draw_row(stdscr, y, x, label, value, width, label_color=COLOR_LABEL, value_c
         pass
 
 
-def draw_bar_row(stdscr, y, x, label, pct, width, color):
-    """Row like '│ Usage: 12.3% [████░░░░]'."""
+def draw_bar_row(stdscr, y, x, label, pct, width, color, suffix=""):
+    """Row like '│ Usage: 12.3% [████░░░░]' (optional 'suffix' after the bar)."""
     if y < 0:
         return
     bar_width = max(10, min(30, width - len(label) - 14))
@@ -166,7 +246,33 @@ def draw_bar_row(stdscr, y, x, label, pct, width, color):
     try:
         stdscr.addstr(y, x, text[:width], curses.color_pair(COLOR_LABEL))
         stdscr.addstr(y, x + len(text), bar[: max(0, width - len(text) - 1)], curses.color_pair(color))
-        stdscr.addstr(y, x + len(text) + len(bar), "]", curses.color_pair(COLOR_LABEL))
+        end = "]" + (f" {suffix}" if suffix else "")
+        stdscr.addstr(y, x + len(text) + len(bar), end[: max(0, width - len(text) - len(bar))], curses.color_pair(COLOR_LABEL))
+    except curses.error:
+        pass
+
+
+def draw_two_col_row(stdscr, y, x, width, left_label, left_value, right_label=None, right_value=None,
+                     left_label_color=COLOR_LABEL, left_value_color=COLOR_VALUE,
+                     right_label_color=COLOR_LABEL, right_value_color=COLOR_VALUE):
+    """One box row with two label/value pairs side by side (right half starts at width//2).
+    Empty labels/values are skipped; segments never bleed past their half."""
+    if y < 0:
+        return
+    split = max(10, width // 2)
+    l_label = f"│ {left_label}"
+    try:
+        stdscr.addstr(y, x, l_label[: min(width, split)], curses.color_pair(left_label_color))
+        if left_value:
+            lv = f" {left_value}"
+            stdscr.addstr(y, x + len(l_label), lv[: max(0, split - len(l_label))], curses.color_pair(left_value_color))
+        if right_label is not None:
+            r_label = f" {right_label}"
+            stdscr.addstr(y, x + split, r_label[: max(0, width - split)], curses.color_pair(right_label_color))
+            if right_value:
+                rv = f" {right_value}"
+                stdscr.addstr(y, x + split + len(r_label),
+                              rv[: max(0, width - split - len(r_label))], curses.color_pair(right_value_color))
     except curses.error:
         pass
 
@@ -192,6 +298,20 @@ def wall_rate(cur, prev, num_key):
     if dt <= 0:
         return None
     return (cur[num_key] - prev[num_key]) / dt
+
+
+def wall_rate_safe(cur, prev, key):
+    """wall_rate that returns None on a negative delta (engine restart) instead
+    of a nonsense negative rate. Use for spill/cache counters."""
+    if prev is None:
+        return None
+    dt = cur["t"] - prev["t"]
+    if dt <= 0:
+        return None
+    d = cur.get(key, 0.0) - prev.get(key, 0.0)
+    if d < 0:
+        return None
+    return d / dt
 
 
 def avg_rate(history, num_key, den_key):
