@@ -5,13 +5,14 @@ Each engine module exposes:
 State dict (owned by the entrypoint): prev, history, rate_hist, start_time, model_name.
 """
 
-from . import mlx_serve, omlx, tensorfold, vllm
+from . import mlx_serve, omlx, splash, tensorfold, vllm
 
 ENGINES = {
     "vllm": vllm,
     "tensorfold": tensorfold,
     "mlx-serve": mlx_serve,
     "omlx": omlx,
+    "splash": splash,
 }
 
 
@@ -27,6 +28,9 @@ def detect_backend(host, port):
     if isinstance(h, dict) and "engine_pool" in h:
         return "omlx"
     m, _ = fetch_metrics(host, port)
+    # Splash emits splash:* metrics
+    if any(k.startswith("splash_") for k in m):
+        return "splash"
     # mlx-serve also emits vllm:* compat counters, so check its native prefix FIRST
     if any(k.startswith("mlx_serve:") for k in m):
         return "mlx-serve"
