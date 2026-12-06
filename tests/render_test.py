@@ -1,6 +1,6 @@
 """Headless render test: one clean frame per engine backend (live where reachable).
 
-Usage: python3 tests/render_test.py [omlx|mlx-serve]
+Usage: python3 tests/render_test.py [omlx|mlx-serve|splash]
 """
 import os
 import sys
@@ -16,6 +16,7 @@ curses.A_BOLD = 0
 
 import engines.mlx_serve as mlx_serve  # noqa: E402
 import engines.omlx as omlx  # noqa: E402
+import engines.splash as splash  # noqa: E402
 
 
 class FakeScr:
@@ -57,4 +58,8 @@ if __name__ == "__main__":
     elif which == "mlx-serve":
         cur = mlx_serve.sample("localhost", 8000)
         render("mlx-serve :8000", lambda scr: mlx_serve.draw(
+            scr, cur, None, [cur], time.time() - 60, "localhost", 8000, 2, rate_hist=None))
+    elif which == "splash":
+        cur = splash.sample("localhost", 8000)
+        render("Splash :8000", lambda scr: splash.draw(
             scr, cur, None, [cur], time.time() - 60, "localhost", 8000, 2, rate_hist=None))

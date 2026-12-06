@@ -1,7 +1,7 @@
 # EngineMetrics
 
 A zero-dependency curses TUI that shows **real-time inference-engine
-metrics** for **vLLM**, **TensorFold**, **mlx-serve** and **oMLX** servers.
+metrics** for **vLLM**, **TensorFold**, **mlx-serve**, **oMLX** and **Splash** servers.
 Like `htop` for your LLM engine.
 
 ```
@@ -43,6 +43,7 @@ engines/
   tensorfold.py        TensorFold backend
   mlx_serve.py         mlx-serve backend
   omlx.py              oMLX backend
+  splash.py            Splash backend
 tests/render_test.py   headless single-frame render harness
 ```
 
@@ -52,10 +53,11 @@ vLLM ships a full Prometheus `/metrics` endpoint. **TensorFold does not (yet)** 
 exposes a partial `tensorfold:*` metric surface plus a rich JSON `/health`. **mlx-serve**
 emits both `vllm:*` compat counters and its own `mlx_serve:*` natives. **oMLX**
 (omlx-server) has no Prometheus at all — it exposes a JSON admin API with per-slot
-in-flight telemetry. This dashboard works with **all four**, auto-detected, so you
-keep one monitoring tool across engines. Where engines only expose cumulative
-counters, it delta-samples between polls to derive live rates — no agent, no
-exporter, no dependencies.
+in-flight telemetry. **Splash** exposes rich `splash:*` Prometheus metrics with live
+decode/prefill rates, detailed memory accounts, KV cache state, and disk cache telemetry.
+This dashboard works with **all five**, auto-detected, so you keep one monitoring tool
+across engines. Where engines only expose cumulative counters, it delta-samples between
+polls to derive live rates — no agent, no exporter, no dependencies.
 
 ## Supported backends
 
@@ -65,8 +67,9 @@ exporter, no dependencies.
 | **TensorFold** | `backend: "tensorfold"` in `/health` | Live PP/TG (engine-time + wall-clock), 120s sparklines, stream states, shared-pool occupancy, kept prompts, MTP acceptance, TTFT/latency averages, cache-hit %, multi-prefill stats |
 | **mlx-serve** | `mlx_serve:*` keys in `/metrics` (checked before `vllm:*` — mlx-serve emits both) | Live TG/PP (wall-clock, from `*_live` gauges that include in-flight slots), in-flight prefill progress bar, GPU util + memory footprint, model card (arch/quant/ctx/MTP/resident), 120s sparklines, prefix-cache hit rates, TTFT/latency averages, serial-decode reasons |
 | **oMLX** | `engine_pool` in `/health` (fallback: `models_discovered` in `/api/status`) | Live TG from per-slot `tokens_per_second` (in-flight), native prefill progress bar with ETA (`processed`/`total`/`speed`), loaded-model cards (engine_type/ctx/size), memory pool + pressure levels, cache efficiency, engine cumulative TPS averages, device info (chip/GPU cores), custom-kernel availability |
+| **Splash** | `splash_*` keys in `/metrics` | Live decode/prefill rates (engine gauges), scheduler state (decoding/prefilling/queued), detailed memory accounts (fixed/kv/states/hot_kv), KV cache pages/extents, disk cache usage + I/O, prefix-cache hit ratio, draft/MTP acceptance, latency percentiles (TTFT/ITL/decode gap), request totals |
 
-Auto-detection can be overridden with `--engine {vllm,tensorfold,mlx-serve,omlx}`.
+Auto-detection can be overridden with `--engine {vllm,tensorfold,mlx-serve,omlx,splash}`.
 
 ## Install & run
 
@@ -152,6 +155,34 @@ in-flight telemetry:
 - **Device** = `/admin/api/device-info` (chip, GPU cores, memory) and
   `custom_kernels` availability from `/api/status`.
 
+## How the Splash numbers are derived
+
+Splash exposes rich `splash:*` Prometheus metrics with live engine gauges and detailed
+telemetry. Key metrics:
+
+- **Decode TG (live)** = `splash_decode_tokens_per_second` — engine-computed instantaneous
+  decode rate (gauge, not delta-sampled).
+- **Prefill PP (live)** = `splash_prefill_tokens_per_second` — engine-computed instantaneous
+  prefill rate (gauge).
+- **Scheduler** = `splash_scheduler_decoding` / `prefilling` / `queued` / `waiting_resources` /
+  `waiting_prefix` — live scheduler state gauges.
+- **Memory** = `splash_memory_current_bytes` / `limit_bytes` / `headroom_bytes` / `peak_bytes`,
+  plus `splash_memory_pressure{state=...}` (normal/warning/critical) and detailed accounts
+  (`splash_memory_account_bytes{account=...,measure=...}` for fixed/kv/states/hot_kv/etc.).
+- **KV cache** = `splash_kv_active_bytes` / `allocated_bytes` / `pages_active` /
+  `pages_allocated` / `free_allocated_pages` / `extents_active`.
+- **Disk cache** = `splash_disk_used_bytes` / `capacity_bytes` / `read_bytes_total` /
+  `written_bytes_total` / `written_last_hour_bytes` / `written_last_day_bytes`, plus
+  `splash_disk_writes_gated{state=...}` (no/budget/closed).
+- **Prefix cache** = `splash_cache_token_hit_ratio` (0-1), `splash_cache_hits_total` /
+  `cold_misses_total`, `splash_cache_reused_tokens_total` / `prompt_tokens_total`.
+- **Draft/MTP** = `splash_draft_acceptance_ratio` (0-1), `splash_drafted_tokens_total` /
+  `accepted_draft_tokens_total`.
+- **Latency** = `splash_ttft_p50_milliseconds` / `p95`, `splash_itl_p50_milliseconds` / `p95`,
+  `splash_decode_gap_p50_milliseconds` / `p99`.
+- **Requests** = `splash_requests_submitted_total` / `completed_total` / `cancelled_total` /
+  `failed_total` / `timed_out_total`.
+
 ## Notes
 
 - Works over plain HTTP to any reachable engine endpoint (LAN or SSH-tunneled).
@@ -160,7 +191,8 @@ in-flight telemetry:
 - Tested against: vLLM (OpenAI-compatible serving), TensorFold on 2× DGX Spark
   (GB10) serving GLM-5.3-Flash NVFP4 with native MTP3, mlx-serve on Apple M5 Max
   serving Qwen3.8-Flash-Next 4-bit with MTP, oMLX (omlx-server v0.7) on Apple
-  M5 Max serving Qwen3.6-35B-A3B / Qwen2.5-7B.
+  M5 Max serving Qwen3.6-35B-A3B / Qwen2.5-7B, Splash on Apple M5 Max serving
+  Qwen4-35B-A3B with native MTP.
 
 ## License
 
