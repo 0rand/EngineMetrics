@@ -13,7 +13,7 @@ from .common import (
     COLOR_BORDER, COLOR_DIM, COLOR_GOOD, COLOR_GREEN, COLOR_RED, COLOR_TITLE,
     COLOR_VALUE, COLOR_WARN, draw_bar_row, draw_box_end, draw_box_start,
     draw_row, fetch_metrics, format_bytes, format_num, format_speed,
-    format_uptime, get_value, http_get,
+    format_uptime, get_value, http_get, prune_rate_hist, sparkline,
 )
 
 SPLASH_KEYS = [
@@ -133,11 +133,11 @@ def tick(stdscr, args, state):
     if not cur.get("_error"):
         state["history"].append(cur)
     draw(stdscr, cur, state["prev"], state["history"], state["start_time"],
-         args.host, args.port, args.interval)
+         args.host, args.port, args.interval, state["rate_hist"])
     state["prev"] = cur if not cur.get("_error") else state["prev"]
 
 
-def draw(stdscr, cur, prev, history, start_time, host, port, interval):
+def draw(stdscr, cur, prev, history, start_time, host, port, interval, rate_hist=None):
     stdscr.erase()
     height, width = stdscr.getmaxyx()
     x = 0
@@ -194,6 +194,10 @@ def draw(stdscr, cur, prev, history, start_time, host, port, interval):
     tg_live = cur["splash_decode_tokens_per_second"]
     pp_live = cur["splash_prefill_tokens_per_second"]
     
+    if rate_hist is not None:
+        rate_hist.append((cur["t"], pp_live, tg_live))
+        prune_rate_hist(rate_hist, 120.0)
+    
     draw_box_start(stdscr, y, x, width, "Live Throughput")
     y += 1
     tg_color = COLOR_GOOD if tg_live >= 30 else COLOR_WARN if tg_live > 0 else COLOR_DIM
@@ -213,6 +217,15 @@ def draw(stdscr, cur, prev, history, start_time, host, port, interval):
              f"decode {format_num(cur['splash_decode_output_tokens_total'])}  "
              f"prefill {format_num(cur['splash_prefill_input_tokens_total'])}", width)
     y += 1
+    if rate_hist is not None and len(rate_hist) >= 2:
+        pp_pts = [r[1] for r in rate_hist]
+        tg_pts = [r[2] for r in rate_hist]
+        pp_max = max((v for v in pp_pts if v is not None), default=0.0)
+        tg_max = max((v for v in tg_pts if v is not None), default=0.0)
+        draw_row(stdscr, y, x, f"PP 120s [{format_speed(pp_max)}]:", f"[{sparkline(pp_pts)}]", width)
+        y += 1
+        draw_row(stdscr, y, x, f"TG 120s [{format_speed(tg_max)}]:", f"[{sparkline(tg_pts)}]", width)
+        y += 1
     draw_box_end(stdscr, y, x, width)
     y += 1
 

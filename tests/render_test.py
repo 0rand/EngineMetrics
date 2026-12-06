@@ -62,4 +62,4 @@ if __name__ == "__main__":
     elif which == "splash":
         cur = splash.sample("localhost", 8000)
         render("Splash :8000", lambda scr: splash.draw(
-            scr, cur, None, [cur], time.time() - 60, "localhost", 8000, 2))
+            scr, cur, None, [cur], time.time() - 60, "localhost", 8000, 2, rate_hist=None))
