@@ -5,14 +5,14 @@ Date: 2026-12-15. Scope: evidence and implementation plan; no native engine chan
 Sections 1–6 retain the initial investigation and its historical deployment
 evidence. Section 7 records the canonical 1.4.2 consumer/card-dashboard update.
 The native suite and two-Spark rollout are logged separately in
-`~/dockers/dsv41-1214-mia-stack/REPORT.md`; the dashboard update changes no native
+`<serving-stack-checkout>/REPORT.md`; the dashboard update changes no native
 source, image, serving configuration or running container.
 
 ## Decision
 
 Restore the previous cache/session snapshot telemetry, but integrate pool and scheduler measurements with the current canonical load ledger rather than resurrecting the retired rich `/health` schema wholesale. Most basic monitoring was a consumer-schema problem and is now repaired in EngineMetrics. Pool/session telemetry has real producer gaps.
 
-A previous native implementation was found locally: `deepseek-v41-zig-pr65` contains the producer, publication hook, health serializer and Prometheus serializer. This is reusable code, not just an old dashboard fixture.
+A previous native implementation was found locally: the prior pr65-based engine fork contains the producer, publication hook, health serializer and Prometheus serializer. This is reusable code, not just an old dashboard fixture.
 
 ## Evidence and scope
 
