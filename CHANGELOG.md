@@ -7,6 +7,18 @@ versioned with SemVer — releases are tagged in git.
 ## Unreleased
 
 ### Added
+- **Sushi engine backend** (`engines/sushi.py`, engine key `sushi`). Sushi is an
+  mlx-serve fork that renamed its native namespace from `mlx_serve:` to `sushi:`
+  while still emitting the `vllm:*` compat counters, so auto-detection previously
+  fell through to the vLLM backend and surfaced only a fraction of the surface.
+  Detection now tests the `sushi:` prefix before `mlx_serve:` and `vllm:`. The
+  backend reads `sushi:prefill_tokens_total` as the prefill numerator — using
+  `vllm:prompt_tokens_total` overstates prefill by roughly the cache-restore
+  share, which on a warm session is the large majority of prompt tokens — and
+  surfaces GPU utilisation/clock, footprint, speculative-decoding acceptance per
+  drafter mode, prefix-cache tier hits (`hot`/`ssd`/`held`) and expert-stream
+  activity. Absent metrics render as `N/A` rather than a fabricated `0`.
+  `engines/vllm.py` and `engines/mlx_serve.py` are unchanged.
 - **TensorFold data layer split out** into `engines/tensorfold_data.py`: metric-name
   resolution, rank/worker targeting and asset provenance now live apart from the
   rendering code in `engines/tensorfold.py`, so engine-schema drift can be handled

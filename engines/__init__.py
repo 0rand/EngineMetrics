@@ -5,7 +5,7 @@ Each engine module exposes:
 State dict (owned by the entrypoint): prev, history, rate_hist, start_time, model_name.
 """
 
-from . import mlx_serve, omlx, splash, tensorfold, vllm
+from . import mlx_serve, omlx, splash, sushi, tensorfold, vllm
 
 ENGINES = {
     "vllm": vllm,
@@ -13,6 +13,7 @@ ENGINES = {
     "mlx-serve": mlx_serve,
     "omlx": omlx,
     "splash": splash,
+    "sushi": sushi,
 }
 
 
@@ -32,6 +33,10 @@ def detect_backend(host, port):
     # Splash emits splash:* metrics
     if any(k.startswith("splash_") for k in m):
         return "splash"
+    # Sushi is an mlx-serve fork that renamed its namespace to sushi: while still emitting
+    # the vllm:* compat counters, so this must be tested before both of those branches.
+    if any(k.startswith("sushi:") for k in m):
+        return "sushi"
     # mlx-serve also emits vllm:* compat counters, so check its native prefix FIRST
     if any(k.startswith("mlx_serve:") for k in m):
         return "mlx-serve"
