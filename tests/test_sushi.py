@@ -117,7 +117,10 @@ def fake_engine(text=SUSHI_TEXT, models=MODELS_JSON):
          mock.patch("engines.sushi.fetch_json", return_value=models), \
          mock.patch("curses.color_pair", return_value=0), \
          mock.patch("engines.common.curses.color_pair", return_value=0), \
-         mock.patch("engines.sushi.tier_footprint", return_value=(30 * 2 ** 30, 104)):
+         mock.patch("engines.sushi.tier_footprint", return_value=(30 * 2 ** 30, 104)), \
+         mock.patch("engines.sushi.shutil.disk_usage",
+                    return_value=type("U", (), {"total": 1000 * 2 ** 30, "used": 400 * 2 ** 30,
+                                                "free": 600 * 2 ** 30})()):
         yield metrics
 
 
@@ -297,17 +300,31 @@ class RenderTest(unittest.TestCase):
             self.assertIn(expect, out, f"missing {expect!r} in:\n{out}")
         self.assertNotIn("Averages (cumulative)", out)
 
-    def test_fill_bar_only_when_capacity_supplied(self):
+    def test_volume_bar_renders_without_any_cli_capacity_flag(self):
+        """No capacity gauge and no --spill-cap: the volume is the only honest denominator."""
         prev = dict(self.cur, t=self.cur["t"] - 2.0)
-        without = FakeStdscr()
-        sushi.draw(without, self.cur, prev, [prev, self.cur], 0.0, "h", 1, 2, [])
-        self.assertIn("--spill-cap for a fill bar", without.text())
-        self.assertNotIn("GiB cap", without.text())
-        withcap = FakeStdscr()
-        sushi.draw(withcap, self.cur, prev, [prev, self.cur], 0.0, "h", 1, 2, [],
-                   spill_cap=64.0)
-        self.assertIn("64 GiB cap", withcap.text())
-        self.assertIn("█", withcap.text())
+        scr = FakeStdscr()
+        sushi.draw(scr, self.cur, prev, [prev, self.cur], 0.0, "h", 1, 2, [])
+        out = scr.text()
+        self.assertIn("Volume used:", out)
+        self.assertIn("█", out)
+        self.assertIn("GiB free of", out)
+        self.assertNotIn("--spill-cap", out)
+
+    def test_backend_reads_no_undefined_cli_args(self):
+        """Contract: every `args.<name>` the backend reads must exist in the CLI parser.
+
+        This is the check that would have caught the fill bar silently never rendering:
+        sushi read args.spill_cap, but --spill-cap had been retired from the parser, and
+        getattr(..., None) turned that into a permanent no-op that no renderer test saw.
+        """
+        import inspect
+        import re
+        from engine_metrics import parse_args
+        defined = set(vars(parse_args([])))
+        read = set(re.findall(r"args\.([a-z_][a-z0-9_]*)", inspect.getsource(sushi)))
+        self.assertEqual(sorted(read - defined), [],
+                         f"sushi reads args.{sorted(read - defined)} that the CLI never defines")
 
     def test_tier_absent_when_not_on_this_host(self):
         cur = dict(self.cur, tier_bytes=None, tier_files=None)

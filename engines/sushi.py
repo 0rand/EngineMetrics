@@ -13,6 +13,7 @@ Every read here goes through `val()`, which returns None when the metric is abse
 import curses
 import os
 import re
+import shutil
 import time
 from collections import deque
 from datetime import datetime
@@ -165,7 +166,7 @@ def tier_footprint(path=TIER_DIR, ttl=TIER_TTL, now=None):
     """On-disk size of the prefix-cache tier, throttled and cached.
 
     Sums *allocated* blocks (st_blocks * 512), not st_size: Sushi's pack files are sparse, so
-    apparent size overstates real disk usage by roughly 3x here (86.7 GiB apparent vs 31 GiB
+    apparent size overstates real usage by roughly 3x here (86.7 GiB apparent vs 31 GiB
     allocated). Allocated is what "how much SSD is this using" means and matches `du`.
 
     Sushi publishes no gauge for the current tier size and no capacity, so the filesystem is
@@ -232,6 +233,14 @@ def sample(host, port):
         except Exception:
             pass
     s["tier_bytes"], s["tier_files"] = tier_footprint()
+    # No capacity gauge exists, so the only honest denominator is the volume the tier lives
+    # on. shutil.disk_usage is a single statfs call — cheap enough for every sample.
+    s["vol_total"] = s["vol_free"] = None
+    try:
+        usage = shutil.disk_usage(TIER_DIR if os.path.isdir(TIER_DIR) else os.path.expanduser("~"))
+        s["vol_total"], s["vol_free"] = usage.total, usage.free
+    except OSError:
+        pass
     s["model"] = sushi_model_info(host, port)
     return s
 
@@ -250,8 +259,7 @@ def tick(stdscr, args, state):
         prune_rate_hist(ssd_hist, 120.0)
 
     draw(stdscr, cur, prev, state["history"], state["start_time"],
-         args.host, args.port, args.interval, state["rate_hist"],
-         ssd_hist=ssd_hist, spill_cap=getattr(args, "spill_cap", None))
+         args.host, args.port, args.interval, state["rate_hist"], ssd_hist=ssd_hist)
     state["prev"] = cur if not cur.get("_error") else state["prev"]
 
 
@@ -298,7 +306,7 @@ def _pct(part, whole):
 
 
 def draw(stdscr, cur, prev, history, start_time, host, port, interval, rate_hist=None,
-         ssd_hist=None, spill_cap=None):
+         ssd_hist=None):
     stdscr.erase()
     height, width = stdscr.getmaxyx()
     x = 0
@@ -493,10 +501,11 @@ def draw(stdscr, cur, prev, history, start_time, host, port, interval, rate_hist
     y += 1
 
     # ---- SSD tier (prefix cache on disk) ----
-    # Sushi publishes write/store/evict byte counters per kind, tier hit counts, and the
-    # on-disk footprint we measure ourselves. It publishes NO read-byte counter and no
-    # capacity, so reads are shown as hit counts and the fill bar appears only when the
-    # operator supplies --spill-cap. Inventing either would be a fabricated number.
+    # Sushi publishes write/store/evict byte counters per kind, tier hit counts, and nothing
+    # about the tier's own size or capacity. So the footprint is measured from allocated
+    # filesystem blocks and the only denominator available is the volume. The retired
+    # --spill-cap option is deliberately NOT reintroduced. Read bytes are not published
+    # either, so reads are shown as tier hit counts and the panel says so.
     tb, tf = cur.get("tier_bytes"), cur.get("tier_files")
     draw_box_start(stdscr, y, x, width, "SSD Tier (prefix cache)")
     y += 1
@@ -505,15 +514,17 @@ def draw(stdscr, cur, prev, history, start_time, host, port, interval, rate_hist
                  value_color=COLOR_DIM)
         y += 1
     else:
-        size = tb / 2 ** 30
-        if spill_cap:
-            draw_bar_row(stdscr, y, x, "On disk:", min(100.0, size / spill_cap * 100), width,
-                         COLOR_RED if size >= spill_cap else COLOR_WARN if size >= spill_cap * 0.8 else COLOR_GOOD)
-            y += 1
-            draw_row(stdscr, y, x, "", f"{size:.1f} GiB in {tf} files  /  {spill_cap:.0f} GiB cap", width)
-        else:
-            draw_row(stdscr, y, x, "On disk:", f"{size:.1f} GiB in {tf} files  (--spill-cap for a fill bar)",
-                     width)
+        draw_row(stdscr, y, x, "On disk:", f"{tb / 2 ** 30:.1f} GiB in {tf} files", width)
+        y += 1
+    vt, vf = cur.get("vol_total"), cur.get("vol_free")
+    if vt and vf is not None:
+        used_pct = (vt - vf) / vt * 100
+        draw_bar_row(stdscr, y, x, "Volume used:", used_pct, width,
+                     COLOR_RED if used_pct >= 90 else COLOR_WARN if used_pct >= 80 else COLOR_GOOD)
+        y += 1
+        draw_row(stdscr, y, x, "", f"{vf / 2 ** 30:.0f} GiB free of {vt / 2 ** 30:.0f} GiB"
+                                   f"  (tier is {tb / vt * 100:.1f}% of the volume)"
+                 if tb is not None else f"{vf / 2 ** 30:.0f} GiB free of {vt / 2 ** 30:.0f} GiB", width)
         y += 1
 
     w_rate = rate_group(cur, prev, "write_bytes")

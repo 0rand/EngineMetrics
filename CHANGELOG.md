@@ -7,14 +7,15 @@ versioned with SemVer — releases are tagged in git.
 ## Unreleased
 
 ### Added
-- **SSD tier panel in the Sushi backend.** Shows the on-disk prefix-cache footprint with a
-  fill bar (against `--spill-cap`, since Sushi publishes no capacity gauge), write MB/s with
-  a 120 s sparkline, the cumulative total split by cache kind (`ssm`/`kv`/`spec`/`qsa`/`meta`),
-  stored vs write-failed bytes, evicted bytes and ops, and prefix-cache tier hits
-  (`hot`/`ssd`/`held`) with an ssd-hits/s rate. The tier size is measured from allocated
-  filesystem blocks, not apparent file size — Sushi's pack files are sparse and `st_size`
-  overstates real usage by roughly 3x. Read bytes are **not** displayed because Sushi
-  publishes no read-byte counter; the panel says so rather than substituting a number.
+- **SSD tier panel in the Sushi backend.** Shows the on-disk prefix-cache footprint, write
+  MB/s with a 120 s sparkline, the cumulative total split by cache kind
+  (`ssm`/`kv`/`spec`/`qsa`/`meta`), stored vs write-failed bytes, evicted bytes and ops, and
+  prefix-cache tier hits (`hot`/`ssd`/`held`) with an ssd-hits/s rate. The tier size is
+  measured from allocated filesystem blocks, not apparent file size — Sushi's pack files are
+  sparse and `st_size` overstates real usage by roughly 3x. The bar is volume usage from
+  `statfs`, because Sushi publishes no capacity gauge; the retired `--spill-cap` option is
+  not reintroduced. Read bytes are **not** displayed because Sushi publishes no read-byte
+  counter; the panel says so rather than substituting a number.
 - **`.gitignore` for local runtime state** — `data/`, `runs/` and the personal
   `enginemetrics*.sh` wrappers are no longer committed by accident.
 - **Sushi engine backend** (`engines/sushi.py`, engine key `sushi`). Sushi is an
