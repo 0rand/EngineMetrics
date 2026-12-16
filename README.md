@@ -4,38 +4,16 @@ A zero-dependency curses TUI that shows **real-time inference-engine
 metrics** for **vLLM**, **TensorFold**, **mlx-serve**, **oMLX** and **Splash** servers.
 Like `htop` for your LLM engine.
 
-```
-╔══════════════════════════════════════════════════════════════════════╗
-║                    TensorFold Performance Dashboard                  ║
-║  Backend: tensorfold  Model: glm-5.3-flash  Host: 192.168.1.8:8100   ║
-╚══════════════════════════════════════════════════════════════════════╝
-  Status: OK (BUSY)
-┌─ Live Throughput (delta-sampled) ──────────────────────────────────┐
-│ Prefill PP (engine): 1,331 tok/s   avg 1,290                       │
-│ Decode TG (engine):  62.7 tok/s   avg 58.4                         │
-│ TG live (wall):      100.9 tok/s   avg 96.2                        │
-│ Streams: decoding 1  prefilling 0  filling 0  paused 0  / max 4    │
-│ PP 120s [1.33K]: [····▁▁▂▄█▆▅▄▃▂▁·]                                │
-│ TG 120s [100.9]: [·····▄▅▆▇█▇▆▅▄▃·]                                │
-└────────────────────────────────────────────────────────────────────┘
-┌─ Live Cache ───────────────────────────────────────────────────────┐
-│ Pool occupancy:  11.6%  [░░░░░░░░░░░░░░░░░░░░░░░░░░░]              │
-│ Spill fill:  40.5%  [████████████░░░░░░░░░░]  51.8/128 GiB         │
-│ RAM pool                          SSD spill tier (streaming)       │
-│ Pool: 1.4M / 2.1M rows free 741K  Stored: 51.8 GiB (63 entries)    │
-│ Kept prompts: 32 (3.0G)           Written: 5.8 GiB · 13 writes     │
-│ Stream KV ratio: 0.0%             Loaded: 0.4 GiB · 41.3K tok      │
-│ Context window: 1.0M              Restore p50/p95: 62.7 / 62.7 ms  │
-│                                   Failures: 0 · Disk free: 1.69T   │
-│ Restore 120s [8.5K]: [·····▄▅▆▇█▆▅▄▃·]                             │
-└────────────────────────────────────────────────────────────────────┘
-┌─ Averages (cumulative) ────────────────────────────────────────────┐
-│ Avg Latency: 10.21s  (n=588)                                       │
-│ Avg TTFT: 1.85s  (n=588)                                           │
-│ MTP Acceptance: 48.9%  (70,755/144,736)                            │
-│ Cache Hit (tokens): 75.4%  (1.4M/1.9M)                             │
-└────────────────────────────────────────────────────────────────────┘
-```
+Native TensorFold monitoring uses `/health.live` for current rates, `/metrics`
+for canonical request/work/session/spill telemetry, `/v1/load` for active prefill
+progress, and `/v1/memory` for context sizing. Missing measurements display as
+`N/A` or a rate gap; an observed zero stays zero.
+
+TensorFold uses **one card dashboard, no pages**: Live Throughput, Live Cache &
+SSD Spill, Latency & Speculation, Work & Requests, and Ranks, Resources & Vision.
+Pool/SSD fill bars and 120-second throughput/restore/write sparklines expose
+activity without a raw metric dump. Small terminals scroll the same dashboard;
+stream context fill is never substituted for logical-pool occupancy.
 
 ## Layout
 
@@ -45,11 +23,19 @@ engines/
   __init__.py          registry (ENGINES) + detect_backend()
   common.py            HTTP, parsing, formatting, rate math, draw helpers
   vllm.py              vLLM backend
-  tensorfold.py        TensorFold backend
+  tensorfold.py        TensorFold backend (rendering + panels)
+  tensorfold_data.py   TensorFold sampling: metric names, rank targets, provenance
   mlx_serve.py         mlx-serve backend
   omlx.py              oMLX backend
   splash.py            Splash backend
-tests/render_test.py   headless single-frame render harness
+docs/
+  ENGINE-METRICS-PORTING.md   porting contract: metric names, units, panel rules
+  vllm-parity-plan.md         vLLM feature-parity plan
+tests/
+  render_test.py              headless single-frame render harness
+  test_tensorfold.py          TensorFold sampling + derivation tests
+  test_tensorfold_suite.py    targets, provenance, optional-exporter tests
+
 ```
 
 ## Why
@@ -69,19 +55,55 @@ polls to derive live rates — no agent, no exporter, no dependencies.
 | Backend | Detection | What you get |
 |---|---|---|
 | **vLLM** | `vllm:*` keys in `/metrics` | Live PP/TG (engine-time + wall-clock, delta-sampled), 120s sparklines, batch shape (tokens/step), KV occupancy + pool tokens, prefix-cache hit rates (live + cumulative), MTP/spec acceptance with τ and per-position decay, ITL/TTFT/E2E/queue latency with p50/p90/p99 percentiles, preemption warnings, finish-reason accounting, scheduler fairness gauges, tool-call traffic profile, model card from `cache_config_info` |
-| **TensorFold** | `backend: "tensorfold"` in `/health` | Live PP/TG (engine-time + wall-clock), 120s sparklines, stream states, shared-pool occupancy, kept prompts, MTP acceptance, TTFT/latency averages, cache-hit %, multi-prefill stats, SSD spill tier panel (stored/written/loaded/restored, fill bar via `--spill-cap`, restore p50/p95, failures, 120s restore sparkline) |
+| **TensorFold** | `tensorfold:*` keys in `/metrics`; execution backends such as `cuda` are not engine names | Server-live PP/TG, active prefill progress/ETA, completed-request windows, 120s sparklines, logical-pool bars, session RAM/KV and NVMe spill/recovery/I/O, latency p50/p90/p99, source/position speculation, request/work/error totals, rank-local resources and optional worker/vision exporters |
 | **mlx-serve** | `mlx_serve:*` keys in `/metrics` (checked before `vllm:*` — mlx-serve emits both) | Live TG/PP (wall-clock, from `*_live` gauges that include in-flight slots), in-flight prefill progress bar, GPU util + memory footprint, model card (arch/quant/ctx/MTP/resident), 120s sparklines, prefix-cache hit rates, TTFT/latency averages, serial-decode reasons |
 | **oMLX** | `engine_pool` in `/health` (fallback: `models_discovered` in `/api/status`) | Live TG from per-slot `tokens_per_second` (in-flight), native prefill progress bar with ETA (`processed`/`total`/`speed`), loaded-model cards (engine_type/ctx/size), memory pool + pressure levels, cache efficiency, engine cumulative TPS averages, device info (chip/GPU cores), custom-kernel availability |
 | **Splash** | `splash_*` keys in `/metrics` | Live decode/prefill rates (engine gauges), scheduler state (decoding/prefilling/queued), detailed memory accounts (fixed/kv/states/hot_kv), KV cache pages/extents, disk cache usage + I/O, prefix-cache hit ratio, draft/MTP acceptance, latency percentiles (TTFT/ITL/decode gap), request totals |
 
 Auto-detection can be overridden with `--engine {vllm,tensorfold,mlx-serve,omlx,splash}`.
 
+## Verified against
+
+The TensorFold backend is developed and measured against a live
+**DeepSeek-V4.1-Flash-1214** deployment on **2x NVIDIA DGX Spark (GB10)** at
+`TP=2` over RoCE — a 552B MoE with a 1M context in 2x128 GB unified memory.
+See [deepseek-v41f-1214-tensorfoldzig-2xSparks-MiaAI-Micachi](https://github.com/0rand/deepseek-v41f-1214-tensorfoldzig-2xSparks-MiaAI-Micachi)
+for the serving recipe that this dashboard observes.
+
+Measured on that stack, `tensorfold.sample()` populates **52 of 54** fields.
+What it reads, live, from the running engine:
+
+| panel value | source | observed |
+|---|---|---|
+| logical KV pool capacity | `kv_pool_capacity_tokens` | 2,097,152 tokens |
+| KV pool available | `kv_pool_available_tokens` | 2,008,320 tokens |
+| NVMe session-tier budget | `spill_budget_bytes` | 137,438,953,472 B (128 GiB) |
+| NVMe session-tier used | `spill_stored_bytes` | 10,718,191,616 B |
+| session RAM entries | `session_ram_entries` | 21 |
+| live decode rate | `/health.live` | 106 tok/s (matches a 4-way bench aggregate) |
+| device footprint | `device_bytes` | 109.4 GB |
+| cumulative cached prompt tokens | `cached_tokens_total` | 1,680,832 |
+
+Two fields stay `N/A` because the engine does not emit them —
+`prompt_cache_bytes` and `prompt_cache_states`. They are reported as absent
+rather than inferred, substituted or zero-filled: an observed zero means zero,
+and a missing measurement means missing.
+
+Engine generations differ in *where* this telemetry lives. Older native builds
+expose a flat `/health` with `pool_*`, `kept_*`, `spill.*` and `graphs.*` keys;
+newer ones expose a nested `/health` with `live`/`memory`/`status` but publish no
+pool/session/spill series at all. The backend reads the canonical `tensorfold:*`
+Prometheus families first and falls back per field, so the same build works
+across both — but a thin engine cannot be made rich by the dashboard. See
+`docs/ENGINE-METRICS-PORTING.md` for the porting contract.
+
+
 ## Install & run
 
 Python 3.8+, stdlib only (curses, urllib, json, re). No pip installs.
 
 ```bash
-python3 engine_metrics.py --host 192.168.1.8 --port 8100          # TensorFold
+python3 engine_metrics.py --host <HEAD_NODE_IP> --port 8100          # TensorFold
 python3 engine_metrics.py --host localhost --port 8000            # oMLX / mlx-serve (auto-detected)
 python3 engine_metrics.py --host localhost --port 8000 --engine omlx   # forced
 ```
@@ -93,39 +115,90 @@ python3 engine_metrics.py --host localhost --port 8000 --engine omlx   # forced
 | `--engine` | `auto` | Force backend (`vllm` / `tensorfold` / `mlx-serve` / `omlx`) instead of auto-detect |
 | `--interval` | `2` | Refresh seconds |
 | `--window` | `15` | Rate-averaging window (samples) |
-| `--spill-cap` | — | TensorFold spill-tier capacity in GiB; fallback for the `Spill fill` bar when `/health` has no `spill.gib` (the engine's configured `SPILL_GIB` is preferred) |
+| `--worker-metrics-url` | unset | Optional worker HTTP(S) exporter; never the binary TP/RPC port |
+| `--vision-metrics-url` | unset | Optional vision HTTP(S) exporter; never the encoder RPC port |
+| `--api-key-file` | unset | Head API bearer token file |
+| `--metrics-key-file` | unset | Shared optional exporter bearer token file |
+| `--worker-metrics-key-file` / `--vision-metrics-key-file` | unset | Per-exporter token override |
 
 Keys: `q` quit · `r` reset uptime · `c` clear rate history/sparklines.
+TensorFold: `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `Home`/`End` scroll the cards.
+No Tab, Left/Right or numbered pages.
+
+```bash
+python3 engine_metrics.py --engine tensorfold --host 127.0.0.1 --port 8100 --interval 1
+# Optional exporters; provide a reachable URL (for example via an SSH tunnel).
+python3 engine_metrics.py --engine tensorfold --host 127.0.0.1 --port 8100 \
+  --worker-metrics-url http://127.0.0.1:18101/metrics \
+  --vision-metrics-url http://127.0.0.1:18951/metrics \
+  --metrics-key-file "$HOME/.local/state/dsv41-tensorfold/metrics-key"
+```
 
 ## How the TensorFold numbers are derived
 
-TensorFold's counters are **cumulative** (finished requests), so the dashboard
-delta-samples between polls:
+- **Live prefill/decode** read `/health.live.prefill_tokens_per_second` and
+  `decode_tokens_per_second` directly. CUDA decode is a fixed two-second rolling
+  rate; prefill reports the latest completed prefill piece while it is recent.
+  Neither requires a finished request. Server zero remains zero even when
+  completed counters jump. Missing/stale live rates show gaps, **never** a
+  completed-counter fallback presented as live throughput.
+- **Active prefill** uses `/v1/load.prefill_progress` (`total_tokens`,
+  `processed_tokens`, `left_tokens`, `workset_revision`). ETA requires positive
+  progress within the same process, revision and total; idle, unknown, reset or
+  changing worksets have no ETA.
+- **Completed PP/TG** uses rolling deltas of `tensorfold:prompt_tokens_total`
+  over `request_prefill_seconds_sum`, and `generation_tokens_total` over
+  `request_decode_seconds_sum`. These are tokens per summed request-second,
+  not GPU compute utilization or cluster wall throughput. Prompt counts can
+  include restored/cached tokens. No elapsed-time progress produces a gap.
+- **Speculation** keeps MTP `accepted/drafted` separate from source/position
+  `accepted/verified`. Unverified positions have no acceptance ratio.
+  Compatibility aliases and follower logical counters are never added.
+- **Latency** shows lifetime averages and p50/p90/p99 interpolated from matching
+  histogram buckets. TTFT, E2E, queue, true inter-token gaps (ITL), and per-request
+  average output-token time (TPOT) remain separate populations.
+- **Stream fill** is the maximum labelled `kv_cache_usage_ratio` value.
+  It measures stream tokens against the context window, not shared-pool use.
+- **Shared pool**, when exported, reads `kv_pool_capacity_tokens`,
+  `kv_pool_available_tokens`, `kv_pool_reclaimable_tokens` and
+  `kv_pool_promised_tokens`. Distinct pool series are summed, not overwritten.
+- **Prompt cache** reads conditional `prompt_cache_states/bytes` and
+  `prompt_tokens_cached_total`. DeepSeek's paged-session store is separate;
+  absent generic prompt-cache metrics do not mean session caching is disabled.
+- **Session RAM / NVMe** uses `session_ram_entries`, `session_bounded_bytes`,
+  `session_kv_bytes`, resumes by `tier`, evictions/drops, and canonical `spill_*`
+  gauges/counters. SSD fill is **charged/budget**, not stored/budget; physical
+  stored bytes, filesystem free space, successful restore tokens, physical read
+  bytes, writes, pending/active I/O, recovery outcomes and failures stay distinct.
+  Restore/write sparklines use successful restored tokens/s and written bytes/s.
+  These counters are process-local: recovered files can exist with zero writes
+  in the current process. Head and optional worker values stay rank-local.
+- **Memory** reads device-held/peak gauges, falling back to `/health.memory`.
+  These are rank-local allocations, not the pair's physical-memory footprint.
+  Context sizing comes from `/health.context.window` or `/v1/memory`.
+- **Missing/reset data**: unavailable counters stay `N/A`; undefined ratios and
+  rate baselines show gaps. A counter reset, process-instance change or failed
+  scrape discards the previous rate baseline.
 
-- **PP (engine)** = Δ`prompt_tokens_total` / Δ`prefill_seconds_total` — engine-time
-  prefill throughput of requests that *finished* in the window. Shows `—` when no
-  request finished (honest gap, not a fake 0).
-- **TG live (wall)** = Δ`completion_tokens_total` / Δwall-clock — the health
-  completion counter **includes in-flight replies**, so this is the true live
-  decode rate you feel in the terminal.
-- **TG (engine)** = Δ`generation_tokens_total` / Δ`decode_seconds_total`.
-- **Live cache** = (`pool_tokens` − `pool_free_tokens`) / `pool_tokens` — shared
-  cache-pool occupancy — plus per-stream `kv_cache_usage_ratio` and `kept_prompts`.
-- **MTP acceptance** = `accepted_total` / `drafted_total` — TensorFold counts
-  drafted *tokens* (not rounds), so no vLLM-style ×k multiplier.
-- **SSD spill tier** (patch 0088's disk cache, `/health` → `spill`; engines
-  without it keep the old single-column panel): `Stored` is `stored_bytes`,
-  `Written`/`Loaded` are cumulative `written_bytes`/`loaded_bytes` with
-  `(+X/s)` wall-rate deltas between polls — hidden when the window had no
-  progress (honest gap) and suppressed after an engine restart's negative
-  delta. `Restored` tokens = `loaded_tokens`; `Restore p50/p95` are the
-  engine's own restore-latency percentiles; failure counters and disk free
-  round out the health picture. The `Spill fill` bar uses the engine's
-  `/health` `spill.gib` (its configured `SPILL_GIB`); `--spill-cap GIB` is a
-  fallback for older engines — never guessed. The
-  `Restore 120s` sparkline samples restored tok/s exactly like the PP/TG ones.
-- **Averages** = `request_latency_seconds` / `time_to_first_token_seconds`
-  histogram sum ÷ count.
+`/v1/metrics` aliases `/metrics`. `/v1/load` exposes native load-ledger groups
+only when the family publishes them. `/stats` and `/dashboard` require the
+server's `--dashboard` flag; they are not needed by this monitor.
+
+The legacy top-level `/health` stream/pool/spill protocol and `--spill-cap`
+option have been removed. A configured disk capacity cannot establish stored
+bytes, restore rates or cache hits; unsupported session/spill and multi-prefill
+detail is shown as `N/A` rather than inferred.
+
+Run the isolated monitoring regressions and the live render harness:
+
+```bash
+python3 -m unittest discover -s tests -p 'test_*.py' -v
+python3 tests/render_test.py tensorfold 127.0.0.1 8100
+```
+
+The local `vllmdash` wrapper forwards arguments after its defaults, so options
+such as `vllmdash --interval 1 --window 10` override them.
+
 
 ## How the vLLM numbers are derived
 

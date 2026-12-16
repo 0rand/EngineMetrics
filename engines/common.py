@@ -2,10 +2,14 @@
 
 import curses
 import json
+import math
+import socket
 import re
 import time
 import urllib.request
 import urllib.error
+from pathlib import Path
+from urllib.parse import urlsplit
 
 # Color pair IDs
 COLOR_TITLE = 1
@@ -35,15 +39,79 @@ def init_colors():
     curses.init_pair(COLOR_GREEN, curses.COLOR_GREEN, -1)
 
 
-def http_get(url, timeout=5):
-    req = urllib.request.Request(url)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8")
+_HTTP_KEYS = {}
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 
-def fetch_json(host, port, path):
+def read_key_file(path):
+    """Read a bearer token without putting its contents in diagnostics."""
+    if not path:
+        return None
     try:
-        return json.loads(http_get(f"http://{host}:{port}{path}"))
+        with Path(path).open("rb") as stream:
+            raw = stream.read(4097)
+        key = raw.decode("ascii").strip()
+    except (OSError, UnicodeError):
+        raise ValueError("cannot read authentication key file") from None
+    if not key or len(raw) > 4096 or any(ord(c) < 33 or ord(c) > 126 for c in key):
+        raise ValueError("authentication key file must contain one bounded ASCII token")
+    return key
+
+
+def validate_metrics_url(url):
+    """Credentials belong in files, never URLs, argv or diagnostic output."""
+    try:
+        parts = urlsplit(url)
+        valid = (parts.scheme in ("http", "https") and parts.hostname and
+                 parts.username is None and parts.password is None and
+                 not parts.query and not parts.fragment and parts.port != 0)
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError("metrics URL must be HTTP(S), without credentials, query or fragment")
+    return url
+
+
+def configure_http(host, port, key):
+    """Scope the head API credential to its exact origin; other engines keep their API."""
+    _HTTP_KEYS.clear()
+    if key:
+        _HTTP_KEYS[("http", host.lower(), port)] = key
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def http_error(error):
+    if isinstance(error, urllib.error.HTTPError):
+        return f"HTTP {error.code}"
+    if isinstance(error, (TimeoutError, socket.timeout)):
+        return "request timed out"
+    if isinstance(error, ValueError):
+        return "invalid or oversized response"
+    return "connection unavailable"
+
+
+def http_get(url, timeout=5, headers=None, max_bytes=MAX_RESPONSE_BYTES):
+    parts = urlsplit(url)
+    if headers is None:
+        key = _HTTP_KEYS.get((parts.scheme, (parts.hostname or "").lower(),
+                              parts.port or (443 if parts.scheme == "https" else 80)))
+        headers = {"Authorization": "Bearer " + key} if key else {}
+    req = urllib.request.Request(url, headers=headers)
+    # Never forward a bearer credential to a redirect target.
+    with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as resp:
+        data = resp.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError("response too large")
+        return data.decode("utf-8")
+
+
+def fetch_json(host, port, path, timeout=5, headers=None):
+    try:
+        return json.loads(http_get(f"http://{host}:{port}{path}", timeout=timeout, headers=headers))
     except Exception:
         return None
 
@@ -54,7 +122,7 @@ def fetch_metrics(host, port):
     try:
         text = http_get(f"http://{host}:{port}/metrics")
     except Exception as e:
-        return {"_error": str(e)}, None
+        return {"_error": http_error(e)}, None
     metrics, model_name = {}, None
     for line in text.split("\n"):
         line = line.strip()
@@ -82,17 +150,22 @@ def get_value(metrics, key, default=0.0):
 
 
 _LABEL_PAIR_RE = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
-_METRIC_LINE_RE = re.compile(r"^([\w:]+)(?:\{([^}]*)\})?\s+([\d.eE+-]+)$")
+_METRIC_LINE_RE = re.compile(
+    r'^([\w:]+)(?:\{((?:[^"{}]|"(?:[^"\\]|\\.)*")*)\})?\s+'
+    r'([+-]?(?:Inf|NaN|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?))(?:\s+\d+)?$')
 
 
 def parse_labels(label_str):
     """Parse a Prometheus label string 'k="v",k2="v2"' into a dict."""
     if not label_str:
         return {}
-    return {k: v.replace('\\"', '"') for k, v in _LABEL_PAIR_RE.findall(label_str)}
+    def unescape(match):
+        return {"n": "\n", "\\": "\\", '"': '"'}[match.group(1)]
+    return {k: re.sub(r'\\([n\\"])', unescape, v)
+            for k, v in _LABEL_PAIR_RE.findall(label_str)}
 
 
-def fetch_metrics_labeled(host, port, keep_buckets=False):
+def fetch_metrics_labeled(host, port, keep_buckets=False, *, url=None, headers=None, timeout=5):
     """Label-aware /metrics parse.
 
     Returns (flat, series, model_name):
@@ -104,9 +177,14 @@ def fetch_metrics_labeled(host, port, keep_buckets=False):
     keep_buckets=True (they are the raw material for percentile estimates).
     """
     try:
-        text = http_get(f"http://{host}:{port}/metrics")
+        text = http_get(url or f"http://{host}:{port}/metrics", timeout=timeout, headers=headers)
     except Exception as e:
-        return {"_error": str(e)}, {}, None
+        return {"_error": http_error(e)}, {}, None
+    return parse_metrics_labeled(text, keep_buckets)
+
+
+def parse_metrics_labeled(text, keep_buckets=False):
+    """Parse bounded HTTP text while preserving complete histogram label populations."""
     flat, series, model_name = {}, {}, None
     for line in text.split("\n"):
         line = line.strip()
@@ -116,6 +194,8 @@ def fetch_metrics_labeled(host, port, keep_buckets=False):
         if not m:
             continue
         name, labels_s, value = m.group(1), m.group(2) or "", float(m.group(3))
+        if not math.isfinite(value):
+            continue
         if "_created" in name:
             continue
         if name.endswith("_bucket") and not keep_buckets:

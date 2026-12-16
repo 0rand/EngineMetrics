@@ -21,9 +21,10 @@ def detect_backend(host, port):
     from .common import fetch_json, fetch_metrics
 
     h = fetch_json(host, port, "/health") or {}
-    # TensorFold declares itself
-    if isinstance(h, dict) and h.get("backend"):
-        return h["backend"]
+    # Native TensorFold reports an execution backend such as "cuda", not an engine key.
+    backend = h.get("backend") if isinstance(h, dict) else None
+    if isinstance(backend, str) and backend in ENGINES:
+        return backend
     # oMLX /health: {"status": "healthy", "engine_pool": {...}, ...}
     if isinstance(h, dict) and "engine_pool" in h:
         return "omlx"
@@ -36,7 +37,7 @@ def detect_backend(host, port):
         return "mlx-serve"
     if any(k.startswith("vllm:") for k in m):
         return "vllm"
-    if any(k.startswith("tensorfold") for k in m):
+    if any(k.startswith("tensorfold:") for k in m):
         return "tensorfold"
     # oMLX fallback probe (no /metrics): /api/status has models_discovered
     s = fetch_json(host, port, "/api/status")
