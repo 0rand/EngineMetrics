@@ -7,4 +7,5 @@ data/
 runs/
 enginemetrics.sh
 enginemetrics8080.sh
+*.bak
 
