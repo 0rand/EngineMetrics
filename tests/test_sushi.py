@@ -312,17 +312,22 @@ class RenderTest(unittest.TestCase):
         self.assertNotIn("--spill-cap", out)
 
     def test_backend_reads_no_undefined_cli_args(self):
-        """Contract: every `args.<name>` the backend reads must exist in the CLI parser.
+        """Contract: every CLI attribute the backend reads must exist in the parser.
 
         This is the check that would have caught the fill bar silently never rendering:
         sushi read args.spill_cap, but --spill-cap had been retired from the parser, and
         getattr(..., None) turned that into a permanent no-op that no renderer test saw.
+
+        Both access forms are matched. Matching only `args.x` would miss `getattr(args,
+        "x", default)` — which is precisely how the original defect hid from this test.
         """
         import inspect
         import re
         from engine_metrics import parse_args
         defined = set(vars(parse_args([])))
-        read = set(re.findall(r"args\.([a-z_][a-z0-9_]*)", inspect.getsource(sushi)))
+        src = inspect.getsource(sushi)
+        read = set(re.findall(r"args\.([a-z_][a-z0-9_]*)", src))
+        read |= set(re.findall(r'getattr\(\s*args\s*,\s*["\']([a-z_][a-z0-9_]*)["\']', src))
         self.assertEqual(sorted(read - defined), [],
                          f"sushi reads args.{sorted(read - defined)} that the CLI never defines")
 
