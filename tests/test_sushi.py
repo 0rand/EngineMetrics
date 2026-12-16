@@ -10,6 +10,9 @@ a fixture rather than a live server:
 """
 
 import contextlib
+import os
+import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -62,6 +65,14 @@ sushi:spec_plain_rounds_total 12
 sushi:prefix_cache_tier_hits_total{tier="hot"} 0
 sushi:prefix_cache_tier_hits_total{tier="ssd"} 242
 sushi:prefix_cache_tier_hits_total{tier="held"} 1473
+sushi:prefix_cache_write_bytes_total{kind="kv"} 1000
+sushi:prefix_cache_write_bytes_total{kind="ssm"} 2000
+sushi:prefix_cache_write_failed_bytes_total 40628
+sushi:prefix_cache_store_bytes_total{kind="kv"} 900
+sushi:prefix_cache_store_bytes_total{kind="ssm"} 1800
+sushi:prefix_cache_evictions_total{tier="ssd"} 7
+sushi:prefix_cache_evicted_bytes_total{tier="ssd"} 500
+sushi:prompt_tok_cache_hits_total{kind="prefix"} 12
 sushi:spec_drafted_tokens_total{mode="mtp"} 1000
 sushi:spec_drafted_tokens_total{mode="dspark"} 0
 sushi:spec_accepted_tokens_total{mode="mtp"} 600
@@ -105,7 +116,8 @@ def fake_engine(text=SUSHI_TEXT, models=MODELS_JSON):
          mock.patch("engines.sushi.fetch_metrics", return_value=(metrics, None)), \
          mock.patch("engines.sushi.fetch_json", return_value=models), \
          mock.patch("curses.color_pair", return_value=0), \
-         mock.patch("engines.common.curses.color_pair", return_value=0):
+         mock.patch("engines.common.curses.color_pair", return_value=0), \
+         mock.patch("engines.sushi.tier_footprint", return_value=(30 * 2 ** 30, 104)):
         yield metrics
 
 
@@ -179,6 +191,44 @@ class SampleTest(unittest.TestCase):
         self.assertTrue(sushi._LINE_RE.match('sushi:prefix_cache_tier_hits_total{tier="hot"} 0'))
         self.assertIsNone(sushi._LINE_RE.match('sushi:x{1="a"} 0'))
 
+    def test_lab_sum_totals_across_labels_not_the_last_one(self):
+        """common.fetch_metrics keeps only the last label set per name, so the flat value of
+        a labelled family is one arbitrary kind — summing labels is the only correct total."""
+        with fake_engine():
+            cur = sushi.sample("h", 1)
+        self.assertEqual(sushi.lab_sum(cur, "write_bytes"), 3000.0)   # kv 1000 + ssm 2000
+        self.assertEqual(sushi.lab_sum(cur, "store_bytes"), 2700.0)
+        self.assertEqual(sushi.lab_sum(cur, "evictions"), 7.0)
+        self.assertNotEqual(sushi.lab_sum(cur, "write_bytes"),
+                            sushi.val(cur, "sushi:prefix_cache_write_bytes_total"))
+
+    def test_rate_group_over_labelled_family(self):
+        with fake_engine():
+            cur = sushi.sample("h", 1)
+        prev = dict(cur, t=cur["t"] - 2.0)
+        prev["labelled"] = dict(cur["labelled"],
+                                write_bytes={"kv": 500.0, "ssm": 1000.0})
+        self.assertAlmostEqual(sushi.rate_group(cur, prev, "write_bytes"), 750.0)
+
+
+class TierFootprintTest(unittest.TestCase):
+    def test_counts_allocated_blocks_not_apparent_size(self):
+        """Sushi's packs are sparse; summing st_size would report ~3x the real disk usage."""
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "sparse.pack")
+            with open(p, "wb") as fh:
+                fh.truncate(64 * 2 ** 20)          # 64 MiB apparent, ~0 allocated
+            apparent = os.stat(p).st_size
+            nbytes, nfiles = sushi.tier_footprint(path=d, ttl=0, now=time.time() + 1e6)
+            self.assertEqual(nfiles, 1)
+            self.assertEqual(apparent, 64 * 2 ** 20)
+            self.assertLess(nbytes, apparent, "sparse file must not be counted at apparent size")
+
+    def test_missing_dir_reports_none_not_zero(self):
+        b, f = sushi.tier_footprint(path="/nonexistent/sushi/tier", ttl=0, now=time.time() + 2e6)
+        self.assertIsNone(b)
+        self.assertIsNone(f)
+
 
 class RateTest(unittest.TestCase):
     def setUp(self):
@@ -230,6 +280,41 @@ class RenderTest(unittest.TestCase):
                        "ssd 242", "off (feature idle", "qwen4_exp",
                        "Rounds: spec 40  plain 12"):
             self.assertIn(expect, out, f"missing {expect!r} in:\n{out}")
+
+    def test_ssd_tier_box_replaces_cumulative_averages(self):
+        prev = dict(self.cur, t=self.cur["t"] - 2.0)
+        prev_lab = {g: dict(v) for g, v in self.cur["labelled"].items()}
+        for g in ("write_bytes", "store_bytes"):
+            prev_lab[g]["kv"] -= 500.0
+            prev_lab[g]["ssm"] -= 1000.0
+        prev["labelled"] = prev_lab
+        scr = FakeStdscr()
+        sushi.draw(scr, self.cur, prev, [prev, self.cur], 0.0, "h", 1, 2, [])
+        out = scr.text()
+        for expect in ("SSD Tier (prefix cache)", "On disk: 30.0 GiB in 104 files",
+                       "Writes:", "by kind:", "Stored:", "Evicted:", "Tier hits:",
+                       "byte counter not published"):
+            self.assertIn(expect, out, f"missing {expect!r} in:\n{out}")
+        self.assertNotIn("Averages (cumulative)", out)
+
+    def test_fill_bar_only_when_capacity_supplied(self):
+        prev = dict(self.cur, t=self.cur["t"] - 2.0)
+        without = FakeStdscr()
+        sushi.draw(without, self.cur, prev, [prev, self.cur], 0.0, "h", 1, 2, [])
+        self.assertIn("--spill-cap for a fill bar", without.text())
+        self.assertNotIn("GiB cap", without.text())
+        withcap = FakeStdscr()
+        sushi.draw(withcap, self.cur, prev, [prev, self.cur], 0.0, "h", 1, 2, [],
+                   spill_cap=64.0)
+        self.assertIn("64 GiB cap", withcap.text())
+        self.assertIn("█", withcap.text())
+
+    def test_tier_absent_when_not_on_this_host(self):
+        cur = dict(self.cur, tier_bytes=None, tier_files=None)
+        scr = FakeStdscr()
+        sushi.draw(scr, cur, None, [cur], 0.0, "h", 1, 2, [])
+        self.assertIn("tier not on this host", scr.text())
+        self.assertNotIn("On disk: 0.0 GiB", scr.text())
 
     def test_first_frame_reports_no_rates(self):
         scr = FakeStdscr()

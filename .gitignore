@@ -1,2 +1,10 @@
 __pycache__/
 *.pyc
+
+# Local runtime state: scraped run history and the personal launcher wrappers.
+# Neither is part of the dashboard itself.
+data/
+runs/
+enginemetrics.sh
+enginemetrics8080.sh
+

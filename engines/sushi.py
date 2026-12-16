@@ -11,8 +11,10 @@ Every read here goes through `val()`, which returns None when the metric is abse
 """
 
 import curses
+import os
 import re
 import time
+from collections import deque
 from datetime import datetime
 
 from .common import (
@@ -33,14 +35,6 @@ VLLM_KEYS = [
     "vllm:num_requests_waiting",
     "vllm:prefix_cache_hits_total",
     "vllm:prefix_cache_queries_total",
-    "vllm:e2e_request_latency_seconds_sum",
-    "vllm:e2e_request_latency_seconds_count",
-    "vllm:request_prefill_time_seconds_sum",
-    "vllm:request_prefill_time_seconds_count",
-    "vllm:request_decode_time_seconds_sum",
-    "vllm:request_decode_time_seconds_count",
-    "vllm:time_to_first_token_seconds_sum",
-    "vllm:time_to_first_token_seconds_count",
 ]
 
 SUSHI_KEYS = [
@@ -66,6 +60,7 @@ SUSHI_KEYS = [
         "prefix_cache_hot_bytes",
         "prefix_cache_evictions_total",
         "prefix_cache_write_bytes_total",
+        "prefix_cache_write_failed_bytes_total",
         "request_failed_total",
         "request_rejected_total",
         "generation_tokens_unfinished_total",
@@ -82,6 +77,11 @@ LABELLED = {
     "drafted": NS + "spec_drafted_tokens_total",    # mode="mtp"|"dspark"|...
     "accepted": NS + "spec_accepted_tokens_total",
     "serial": NS + "decode_serial_total",           # reason="..."
+    "evictions": NS + "prefix_cache_evictions_total",      # tier=
+    "evicted_bytes": NS + "prefix_cache_evicted_bytes_total",  # tier=
+    "write_bytes": NS + "prefix_cache_write_bytes_total",  # kind="kv"|"ssm"|"qsa"|"spec"|"ring"|"meta"
+    "store_bytes": NS + "prefix_cache_store_bytes_total",  # kind=
+    "prompt_hits": NS + "prompt_tok_cache_hits_total",     # kind="exact"|"prefix"
 }
 
 # Expert streaming is a real Sushi feature; it reads zero when the feature is off, so it
@@ -154,6 +154,52 @@ def _labelled(text):
     return out
 
 
+TIER_DIR = os.path.expanduser("~/.sushi/kv-cache")
+TIER_TTL = 10.0          # seconds between filesystem sweeps
+_tier_at: float = 0.0
+_tier_bytes: "int | None" = None
+_tier_files: "int | None" = None
+
+
+def tier_footprint(path=TIER_DIR, ttl=TIER_TTL, now=None):
+    """On-disk size of the prefix-cache tier, throttled and cached.
+
+    Sums *allocated* blocks (st_blocks * 512), not st_size: Sushi's pack files are sparse, so
+    apparent size overstates real disk usage by roughly 3x here (86.7 GiB apparent vs 31 GiB
+    allocated). Allocated is what "how much SSD is this using" means and matches `du`.
+
+    Sushi publishes no gauge for the current tier size and no capacity, so the filesystem is
+    the only honest source. Returns (bytes, files), or (None, None) when the tier is not on
+    this host — the dashboard may point at a remote engine, and guessing would be worse.
+    """
+    global _tier_at, _tier_bytes, _tier_files
+    now = time.time() if now is None else now
+    if now - _tier_at < ttl and _tier_bytes is not None:
+        return _tier_bytes, _tier_files
+    total = files = 0
+    stack = [path]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            # st_blocks == 0 is a real answer (a sparse hole), not "unsupported":
+                            # falling back to st_size here would re-inflate the number du reports.
+                            total += entry.stat(follow_symlinks=False).st_blocks * 512
+                            files += 1
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    if files == 0 and not os.path.isdir(path):
+        return None, None
+    _tier_at, _tier_bytes, _tier_files = now, total, files
+    return total, files
+
+
 def sushi_model_info(host, port):
     mm = fetch_json(host, port, "/v1/models")
     if not isinstance(mm, dict) or not mm.get("data"):
@@ -185,24 +231,74 @@ def sample(host, port):
             s["labelled"] = _labelled(http_get(f"http://{host}:{port}/metrics"))
         except Exception:
             pass
+    s["tier_bytes"], s["tier_files"] = tier_footprint()
     s["model"] = sushi_model_info(host, port)
     return s
 
 
 def tick(stdscr, args, state):
     cur = sample(args.host, args.port)
+    prev = state["prev"]
     if not cur.get("_error"):
         state["history"].append(cur)
-    draw(stdscr, cur, state["prev"], state["history"], state["start_time"],
-         args.host, args.port, args.interval, state["rate_hist"])
+
+    ssd_hist = state.setdefault("ssd_hist", deque())
+    if prev is not None and not cur.get("_error"):
+        w_rate = rate_group(cur, prev, "write_bytes")
+        hits = _label_delta(cur, prev, "tiers", "ssd")
+        ssd_hist.append((cur["t"], None if w_rate is None else w_rate / 1e6, hits))
+        prune_rate_hist(ssd_hist, 120.0)
+
+    draw(stdscr, cur, prev, state["history"], state["start_time"],
+         args.host, args.port, args.interval, state["rate_hist"],
+         ssd_hist=ssd_hist, spill_cap=getattr(args, "spill_cap", None))
     state["prev"] = cur if not cur.get("_error") else state["prev"]
+
+
+def _label_delta(cur, prev, group, label):
+    """Per-second rate of a labelled counter, or None when either sample lacks it."""
+    a = (cur.get("labelled") or {}).get(group, {}).get(label)
+    b = (prev.get("labelled") or {}).get(group, {}).get(label) if prev else None
+    if a is None or b is None:
+        return None
+    dt = cur["t"] - prev["t"]
+    return None if dt <= 0 or a < b else (a - b) / dt
+
+
+def lab_sum(cur, group):
+    """Total across all labels of a family.
+
+    Needed because common.fetch_metrics keeps only the last label set per metric name, so
+    the flat value for a labelled family is one arbitrary label, never the total.
+    """
+    d = (cur.get("labelled") or {}).get(group) or {}
+    return sum(d.values()) if d else None
+
+
+def rate_group(cur, prev, group):
+    """Per-second rate of a whole labelled family summed across its labels."""
+    a = lab_sum(cur, group)
+    b = lab_sum(prev, group) if prev is not None else None
+    if a is None or b is None:
+        return None
+    dt = cur["t"] - prev["t"]
+    return None if dt <= 0 or a < b else (a - b) / dt
+
+
+def lab_line(cur, group, unit=""):
+    d = (cur.get("labelled") or {}).get(group) or {}
+    if not d:
+        return "N/A"
+    return "  ".join(f"{k} {format_bytes(v)}{unit}" for k, v in
+                     sorted(d.items(), key=lambda kv: -kv[1]) if v > 0) or "all zero"
 
 
 def _pct(part, whole):
     return part / whole * 100 if whole else None
 
 
-def draw(stdscr, cur, prev, history, start_time, host, port, interval, rate_hist=None):
+def draw(stdscr, cur, prev, history, start_time, host, port, interval, rate_hist=None,
+         ssd_hist=None, spill_cap=None):
     stdscr.erase()
     height, width = stdscr.getmaxyx()
     x = 0
@@ -396,18 +492,71 @@ def draw(stdscr, cur, prev, history, start_time, host, port, interval, rate_hist
     draw_box_end(stdscr, y, x, width)
     y += 1
 
-    # ---- Averages (cumulative) ----
-    draw_box_start(stdscr, y, x, width, "Averages (cumulative)")
+    # ---- SSD tier (prefix cache on disk) ----
+    # Sushi publishes write/store/evict byte counters per kind, tier hit counts, and the
+    # on-disk footprint we measure ourselves. It publishes NO read-byte counter and no
+    # capacity, so reads are shown as hit counts and the fill bar appears only when the
+    # operator supplies --spill-cap. Inventing either would be a fabricated number.
+    tb, tf = cur.get("tier_bytes"), cur.get("tier_files")
+    draw_box_start(stdscr, y, x, width, "SSD Tier (prefix cache)")
     y += 1
-    for label, skey, ckey in (
-        ("Avg E2E Latency:", "vllm:e2e_request_latency_seconds_sum", "vllm:e2e_request_latency_seconds_count"),
-        ("Avg TTFT:", "vllm:time_to_first_token_seconds_sum", "vllm:time_to_first_token_seconds_count"),
-        ("Avg Prefill Time:", "vllm:request_prefill_time_seconds_sum", "vllm:request_prefill_time_seconds_count"),
-        ("Avg Decode Time:", "vllm:request_decode_time_seconds_sum", "vllm:request_decode_time_seconds_count"),
-    ):
-        ssum, sn = val(cur, skey), val(cur, ckey)
-        draw_row(stdscr, y, x, label,
-                 "N/A" if not sn else f"{ssum / sn:.2f}s  (n={int(sn)})", width)
+    if tb is None:
+        draw_row(stdscr, y, x, "On disk:", "N/A (tier not on this host)", width,
+                 value_color=COLOR_DIM)
+        y += 1
+    else:
+        size = tb / 2 ** 30
+        if spill_cap:
+            draw_bar_row(stdscr, y, x, "On disk:", min(100.0, size / spill_cap * 100), width,
+                         COLOR_RED if size >= spill_cap else COLOR_WARN if size >= spill_cap * 0.8 else COLOR_GOOD)
+            y += 1
+            draw_row(stdscr, y, x, "", f"{size:.1f} GiB in {tf} files  /  {spill_cap:.0f} GiB cap", width)
+        else:
+            draw_row(stdscr, y, x, "On disk:", f"{size:.1f} GiB in {tf} files  (--spill-cap for a fill bar)",
+                     width)
+        y += 1
+
+    w_rate = rate_group(cur, prev, "write_bytes")
+    w_total = lab_sum(cur, "write_bytes")
+    draw_row(stdscr, y, x, "Writes:",
+             f"{format_speed(None if w_rate is None else w_rate / 1e6)} MB/s   "
+             f"total {format_bytes(w_total) if w_total is not None else 'N/A'}", width)
+    y += 1
+    draw_row(stdscr, y, x, "  by kind:", lab_line(cur, "write_bytes"), width)
+    y += 1
+    st_total = lab_sum(cur, "store_bytes")
+    failed = val(cur, NS + "prefix_cache_write_failed_bytes_total")
+    draw_row(stdscr, y, x, "Stored:",
+             f"{format_bytes(st_total) if st_total is not None else 'N/A'}   "
+             f"write-failed {'N/A' if failed is None else format_bytes(failed)}", width,
+             value_color=COLOR_RED if (failed or 0) > 0 else COLOR_VALUE)
+    y += 1
+    ev_b = lab_sum(cur, "evicted_bytes")
+    ev_n = lab_sum(cur, "evictions")
+    draw_row(stdscr, y, x, "Evicted:",
+             f"{format_bytes(ev_b) if ev_b is not None else 'N/A'} in "
+             f"{int(ev_n) if ev_n is not None else 'N/A'} ops", width)
+    y += 1
+    tiers = (cur.get("labelled") or {}).get("tiers") or {}
+    ssd_rate = _label_delta(cur, prev, "tiers", "ssd")
+    draw_row(stdscr, y, x, "Tier hits:",
+             ("  ".join(f"{t} {int(v)}" for t, v in sorted(tiers.items(), key=lambda kv: -kv[1])) or "N/A")
+             + (f"   ssd {ssd_rate:.2f}/s" if ssd_rate is not None else ""), width)
+    y += 1
+    draw_row(stdscr, y, x, "Reads:",
+             "byte counter not published — hit counts above are the only read signal", width,
+             value_color=COLOR_DIM)
+    y += 1
+    if ssd_hist and len(ssd_hist) >= 2:
+        w_pts = [p[1] for p in ssd_hist]
+        h_pts = [p[2] for p in ssd_hist]
+        draw_row(stdscr, y, x,
+                 f"Write MB/s 120s [{format_speed(max((v for v in w_pts if v is not None), default=0.0))}]:",
+                 f"[{sparkline(w_pts)}]", width)
+        y += 1
+        draw_row(stdscr, y, x,
+                 f"SSD hits/s 120s [{format_speed(max((v for v in h_pts if v is not None), default=0.0))}]:",
+                 f"[{sparkline(h_pts)}]", width)
         y += 1
     draw_box_end(stdscr, y, x, width)
     y += 1
