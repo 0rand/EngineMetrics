@@ -176,6 +176,55 @@ class SuiteArithmetic(unittest.TestCase):
         self.assertIsNone(tf.prefill_progress(dict(after, _instance="new"), before)[1])
 
 
+class SchedulerSourcedPrefill(unittest.TestCase):
+    """Patch 9006 exposes the scheduler's piece offsets as sched_done_tokens /
+    sched_total_tokens. On CUDA the fill_at-derived processed_tokens reads 0 for the
+    whole prompt, so without preferring the scheduler source the bar never moves."""
+
+    def test_cuda_frozen_fill_at_still_yields_a_moving_bar(self):
+        # Exactly the reported symptom: processed_tokens stuck at 0 while the scheduler
+        # has clearly advanced.
+        before = snapshot("", 100)
+        before["_load"] = {"prefill_progress": {
+            "total_tokens": 512191, "processed_tokens": 0, "left_tokens": 512191,
+            "workset_revision": 7,
+            "sched_total_tokens": 512191, "sched_done_tokens": 366592}}
+        after = snapshot("", 130)
+        after["_load"] = {"prefill_progress": dict(
+            before["_load"]["prefill_progress"], sched_done_tokens=411648)}
+        cur, eta = tf.prefill_progress(after, before)
+        self.assertEqual(cur["processed"], 411648)   # scheduler value, not the frozen 0
+        self.assertEqual(cur["total"], 512191)
+        self.assertEqual(cur["remaining"], 512191 - 411648)
+        self.assertFalse(cur["unknown"])
+        self.assertIsNotNone(eta)                    # progress was made, so ETA is valid
+
+    def test_fill_unknown_does_not_suppress_a_scheduler_driven_bar(self):
+        # fill_unknown describes the fill_at path; it must not blank a sched bar.
+        before = snapshot("", 100)
+        before["_load"] = {"fill_unknown": True, "prefill_progress": {
+            "total_tokens": 100, "processed_tokens": None, "left_tokens": None,
+            "workset_revision": 1, "sched_total_tokens": 100, "sched_done_tokens": 40}}
+        after = snapshot("", 102)
+        after["_load"] = {"fill_unknown": True, "prefill_progress": dict(
+            before["_load"]["prefill_progress"], sched_done_tokens=60)}
+        cur, eta = tf.prefill_progress(after, before)
+        self.assertFalse(cur["unknown"])
+        self.assertEqual(cur["processed"], 60)
+        self.assertIsNotNone(eta)
+
+    def test_engines_without_the_patch_still_use_fill_at(self):
+        # No sched keys: fall back to the old source, unchanged behaviour.
+        before = snapshot("", 100)
+        before["_load"] = {"prefill_progress": {"total_tokens": 100, "processed_tokens": 20,
+                                                "left_tokens": 80, "workset_revision": 1}}
+        after = snapshot("", 102)
+        after["_load"] = {"prefill_progress": dict(before["_load"]["prefill_progress"],
+                                                   processed_tokens=40, left_tokens=60)}
+        cur, eta = tf.prefill_progress(after, before)
+        self.assertEqual(cur["processed"], 40)
+        self.assertEqual(eta, 6)
+
 class RankAccounting(unittest.TestCase):
     def test_rank_selection_never_adds_follower_logical_or_session_work(self):
         current = snapshot('tensorfold:generation_tokens_total{rank="0"} 10\n'

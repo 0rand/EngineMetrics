@@ -173,12 +173,24 @@ def prefill_progress(cur, prev):
     def fields(s):
         load = s.get("_load", {})
         progress = load.get("prefill_progress") or {}
+        # Patch 9006 exposes the scheduler's own piece offsets as sched_done_tokens /
+        # sched_total_tokens. Prefer them: on CUDA fill_at stays frozen because the CUDA
+        # serve path never enables the steps path, so the fill_at-derived processed_tokens
+        # reads 0 for the whole prompt and the bar never moves. Older engines without the
+        # patch keep working through the fallback below.
+        sched_total = progress.get("sched_total_tokens")
+        sched_done = progress.get("sched_done_tokens")
+        use_sched = sched_total is not None and sched_done is not None
         return {
-            "total": _number(progress.get("total_tokens", _get(s, "prefill_total_tokens"))),
-            "processed": _number(progress.get("processed_tokens", _get(s, "prefill_processed_tokens"))),
-            "remaining": _number(progress.get("left_tokens")),
+            "total": _number(sched_total if use_sched
+                             else progress.get("total_tokens", _get(s, "prefill_total_tokens"))),
+            "processed": _number(sched_done if use_sched
+                                 else progress.get("processed_tokens", _get(s, "prefill_processed_tokens"))),
+            "remaining": None if use_sched else _number(progress.get("left_tokens")),
             "revision": _number(progress.get("workset_revision", _get(s, "prefill_workset_revision"))),
-            "unknown": load.get("fill_unknown") is True,
+            # fill_unknown describes the fill_at path; it must not suppress a bar that is
+            # being driven by the scheduler source.
+            "unknown": load.get("fill_unknown") is True and not use_sched,
         }
     current = fields(cur)
     total, processed, remaining = (current[k] for k in ("total", "processed", "remaining"))
