@@ -11,10 +11,14 @@ a fixture rather than a live server:
 
 import contextlib
 import os
+from pathlib import Path
+import sys
 import tempfile
 import time
 import unittest
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from engines import ENGINES, detect_backend, sushi
 
