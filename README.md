@@ -142,10 +142,18 @@ python3 engine_metrics.py --engine tensorfold --host 127.0.0.1 --port 8100 \
   Neither requires a finished request. Server zero remains zero even when
   completed counters jump. Missing/stale live rates show gaps, **never** a
   completed-counter fallback presented as live throughput.
-- **Active prefill** uses `/v1/load.prefill_progress` (`total_tokens`,
-  `processed_tokens`, `left_tokens`, `workset_revision`). ETA requires positive
-  progress within the same process, revision and total; idle, unknown, reset or
-  changing worksets have no ETA.
+- **Active prefill** uses `/v1/load.prefill_progress`. It prefers the scheduler's
+  own piece offsets — `sched_done_tokens` / `sched_total_tokens`, exported by recipe
+  patch 9006 — and falls back to the `fill_at`-derived `processed_tokens` /
+  `total_tokens` when those are absent, so engines without the patch keep working.
+  **Why the preference matters:** on CUDA the `fill_at` path is frozen — `fill_at`
+  is advanced only by the steps prefill path, and the CUDA serve path never sets
+  `opts.steps`, so `processed_tokens` reads 0 for the whole prompt and the bar
+  never moves. The scheduler values advance. They are *scheduled* tokens, not
+  *computed* tokens; the two track closely but are not identical.
+  `fill_unknown` describes the `fill_at` path and does not suppress a
+  scheduler-driven bar. ETA requires positive progress within the same process,
+  revision and total; idle, unknown, reset or changing worksets have no ETA.
 - **Completed PP/TG** uses rolling deltas of `tensorfold:prompt_tokens_total`
   over `request_prefill_seconds_sum`, and `generation_tokens_total` over
   `request_decode_seconds_sum`. These are tokens per summed request-second,
