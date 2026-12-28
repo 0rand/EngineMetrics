@@ -15,6 +15,7 @@ curses.color_pair = lambda n: n
 curses.A_BOLD = 0
 
 import engines.mlx_serve as mlx_serve  # noqa: E402
+import engines.nemochonk as nemochonk  # noqa: E402
 import engines.omlx as omlx  # noqa: E402
 import engines.splash as splash  # noqa: E402
 import engines.vllm as vllm  # noqa: E402
@@ -76,6 +77,16 @@ if __name__ == "__main__":
         render("tensorfold live :%d" % port, lambda scr: tf.draw(
             scr, cur2, cur, [cur, cur2], time.time() - 60, host, port, 2,
             cur2.get("_model"), rate_hist=None))
+    elif which == "nemochonk":
+        # live: two samples 3s apart against nemochonk-engine, then render with deltas
+        host, port = "localhost", 8100
+        if len(sys.argv) > 3:
+            host, port = sys.argv[2], int(sys.argv[3])
+        cur = nemochonk.sample(host, port)
+        time.sleep(3)
+        cur2 = nemochonk.sample(host, port)
+        render("nemochonk live :%d" % port, lambda scr: nemochonk.draw(
+            scr, cur2, cur, [cur, cur2], time.time() - 60, host, port, 2, cur2.get("_model"), rate_hist=None))
     elif which == "vllm":
         # live: two samples 3s apart against the engine, then render with deltas
         host, port = "localhost", 8100

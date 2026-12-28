@@ -5,7 +5,7 @@ Each engine module exposes:
 State dict (owned by the entrypoint): prev, history, rate_hist, start_time, model_name.
 """
 
-from . import mlx_serve, omlx, splash, sushi, tensorfold, vllm
+from . import mlx_serve, nemochonk, omlx, splash, sushi, tensorfold, vllm
 
 ENGINES = {
     "vllm": vllm,
@@ -14,6 +14,7 @@ ENGINES = {
     "omlx": omlx,
     "splash": splash,
     "sushi": sushi,
+    "nemochonk": nemochonk,
 }
 
 
@@ -37,6 +38,10 @@ def detect_backend(host, port):
     # the vllm:* compat counters, so this must be tested before both of those branches.
     if any(k.startswith("sushi:") for k in m):
         return "sushi"
+    # nemochonk-engine emits vllm:* compat counters plus its own `nemochonk_*` natives
+    # (underscore, not a namespace colon), so this must precede the vllm branch.
+    if any(k.startswith("nemochonk_") for k in m):
+        return "nemochonk"
     # mlx-serve also emits vllm:* compat counters, so check its native prefix FIRST
     if any(k.startswith("mlx_serve:") for k in m):
         return "mlx-serve"

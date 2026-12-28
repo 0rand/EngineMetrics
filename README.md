@@ -1,8 +1,8 @@
 # EngineMetrics
 
 A zero-dependency curses TUI that shows **real-time inference-engine
-metrics** for **vLLM**, **TensorFold**, **mlx-serve**, **oMLX** and **Splash** servers.
-Like `htop` for your LLM engine.
+metrics** for **vLLM**, **TensorFold**, **mlx-serve**, **oMLX**, **Splash** and
+**NemoChonk** servers. Like `htop` for your LLM engine.
 
 Native TensorFold monitoring uses `/health.live` for current rates, `/metrics`
 for canonical request/work/session/spill telemetry, `/v1/load` for active prefill
@@ -28,6 +28,7 @@ engines/
   mlx_serve.py         mlx-serve backend
   omlx.py              oMLX backend
   splash.py            Splash backend
+  nemochonk.py         NemoChonk backend (nemochonk-engine, 2x DGX Spark TP=2)
 docs/
   ENGINE-METRICS-PORTING.md   porting contract: metric names, units, panel rules
   vllm-parity-plan.md         vLLM feature-parity plan
@@ -59,8 +60,9 @@ polls to derive live rates — no agent, no exporter, no dependencies.
 | **mlx-serve** | `mlx_serve:*` keys in `/metrics` (checked before `vllm:*` — mlx-serve emits both) | Live TG/PP (wall-clock, from `*_live` gauges that include in-flight slots), in-flight prefill progress bar, GPU util + memory footprint, model card (arch/quant/ctx/MTP/resident), 120s sparklines, prefix-cache hit rates, TTFT/latency averages, serial-decode reasons |
 | **oMLX** | `engine_pool` in `/health` (fallback: `models_discovered` in `/api/status`) | Live TG from per-slot `tokens_per_second` (in-flight), native prefill progress bar with ETA (`processed`/`total`/`speed`), loaded-model cards (engine_type/ctx/size), memory pool + pressure levels, cache efficiency, engine cumulative TPS averages, device info (chip/GPU cores), custom-kernel availability |
 | **Splash** | `splash_*` keys in `/metrics` | Live decode/prefill rates (engine gauges), scheduler state (decoding/prefilling/queued), detailed memory accounts (fixed/kv/states/hot_kv), KV cache pages/extents, disk cache usage + I/O, prefix-cache hit ratio, draft/MTP acceptance, latency percentiles (TTFT/ITL/decode gap), request totals |
+| **NemoChonk** | `nemochonk_*` keys in `/metrics` (checked before `vllm:*` — the engine emits both) | Live TG/PP wall-clock with 120s sparklines, computed prefill separated from cache-restored tokens, paged KV pool (tokens + 256-token pages from `/health`), prefix-cache restored share and query hit rate, MTP=3 acceptance plus zero-cost copy-draft, slot occupancy, device/sm/ctx model card. No latency percentiles or τ-per-round: the engine publishes no histograms and no round counter, so those render `N/A` |
 
-Auto-detection can be overridden with `--engine {vllm,tensorfold,mlx-serve,omlx,splash}`.
+Auto-detection can be overridden with `--engine {vllm,tensorfold,mlx-serve,omlx,splash,nemochonk}`.
 
 ## Verified against
 
@@ -97,6 +99,29 @@ Prometheus families first and falls back per field, so the same build works
 across both — but a thin engine cannot be made rich by the dashboard. See
 `docs/ENGINE-METRICS-PORTING.md` for the porting contract.
 
+The NemoChonk backend is developed and measured against a live
+**NemoChonk-Flash-422B-A24B FITQ2 3.5 bpw (Derisked)** deployment on the same
+**2x NVIDIA DGX Spark (GB10)** at `TP=2` over RoCE, served by
+[MiaAI-Lab/nemochonk-engine](https://github.com/MiaAI-Lab/NemoChonk-Engine)
+on a 2,000,128-token paged KV pool. Observed live:
+
+| panel value | source | observed |
+|---|---|---|
+| decode rate | Δ`vllm:generation_tokens_total` / wall | 50.9 tok/s single stream |
+| computed prefill | Δ(`prompt_tokens_total` − `prompt_tokens_cached_total`) | 284.3K tokens lifetime |
+| cache-restored share | `nemochonk_prompt_tokens_cached_total` / `prompt_tokens_total` | 90.1 % (2.6M / 2.9M) |
+| paged pool | `/health` `kv_used_tokens` / `kv_capacity_tokens` | 71.9K / 2.0M tokens |
+| page census | `/health` `kv_used_pages` / `kv_total_pages` | 281 / 7,813 (256 tok/page) |
+| MTP acceptance | `nemochonk_mtp_accepted_total` / `_drafted_total` | 68.2 % cum, 53.8 % live |
+| copy-draft tokens | `nemochonk_copy_draft_accepted_total` | 15.0K |
+
+`vllm:prompt_tokens_total` on this engine counts cache-restored tokens, so using
+it directly as the prefill numerator overstates real compute ~10x on a warm box —
+the backend charts computed and total prefill on separate rows rather than hiding
+the difference. Latency percentiles and τ-per-round are permanently `N/A` unless
+Mia adds histograms and a round counter; the scrape is rank 0 only, because rank 1
+and the vision encoder expose no metrics endpoint.
+
 
 ## Install & run
 
@@ -112,7 +137,7 @@ python3 engine_metrics.py --host localhost --port 8000 --engine omlx   # forced
 |---|---|---|
 | `--host` | `localhost` | Engine host |
 | `--port` | `8100` | Engine port |
-| `--engine` | `auto` | Force backend (`vllm` / `tensorfold` / `mlx-serve` / `omlx`) instead of auto-detect |
+| `--engine` | `auto` | Force backend (`vllm` / `tensorfold` / `mlx-serve` / `omlx` / `splash` / `nemochonk`) instead of auto-detect |
 | `--interval` | `2` | Refresh seconds |
 | `--window` | `15` | Rate-averaging window (samples) |
 | `--worker-metrics-url` | unset | Optional worker HTTP(S) exporter; never the binary TP/RPC port |

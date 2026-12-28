@@ -7,6 +7,21 @@ versioned with SemVer — releases are tagged in git.
 ## Unreleased
 
 ### Added
+- **NemoChonk backend (`engines/nemochonk.py`).** Monitors MiaAI-Lab's `nemochonk-engine`
+  (NemoChonk-Flash-422B FITQ2 3.5 bpw, TP=2 on 2x DGX Spark). The engine emits `vllm:*`
+  compat counters plus its own `nemochonk_*` natives, so detection is ordered before the
+  `vllm` branch — otherwise the vLLM panel renders against a metric set it was not built
+  for and reports MTP, cached tokens and the paged pool as zero or absent. Panels: live
+  TG/PP wall-clock with 120 s sparklines, paged KV pool (tokens and 256-token pages from
+  `/health`, which carries no Prometheus equivalent), prefix-cache restored share and
+  query hit rate, MTP=3 acceptance with copy-draft as a separate zero-cost source, slot
+  occupancy, and a device/sm/ctx card from `/health` + `/props`.
+  `vllm:prompt_tokens_total` includes cache-restored tokens on this engine (90 % of prompt
+  tokens on a warm box), so computed prefill is charted as
+  `prompt_tokens_total - prompt_tokens_cached_total` with the total on its own row rather
+  than silently inflating PP. Latency percentiles and τ-per-round render `N/A`: the engine
+  publishes no histograms and no round counter. Scrape is rank 0 only — rank 1 and the
+  vision encoder expose no metrics endpoint, and `vision: false` on rank 0 is expected.
 - **SSD tier panel in the Sushi backend.** Shows the on-disk prefix-cache footprint, write
   MB/s with a 120 s sparkline, the cumulative total split by cache kind
   (`ssm`/`kv`/`spec`/`qsa`/`meta`), stored vs write-failed bytes, evicted bytes and ops, and
